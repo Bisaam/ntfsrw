@@ -6,7 +6,9 @@ ntfs-3g changes for macOS, used by ntfsrw (applied by build.sh)
    can eject it.
 2. Show the Windows "hidden" attribute as the macOS hidden flag (UF_HIDDEN),
    like macOS's own NTFS driver, and add a chflags handler so hiding or
-   unhiding a file in Finder sets the attribute.
+   unhiding a file in Finder sets the attribute. The volume's root folder is
+   left out: Windows marks it hidden, and macOS would then hide the whole
+   drive from Finder.
 3. Fix creation and change times on macOS. getxtimes, setcrtime and setchgtime
    stored and returned plain Unix seconds where NTFS keeps 100 ns intervals
    since 1601, so Finder showed wrong creation dates and copies wrote dates
@@ -17,7 +19,7 @@ ntfs-3g changes for macOS, used by ntfsrw (applied by build.sh)
 Changes 2-4 are general fixes that could go upstream.
 
 diff --git a/src/ntfs-3g.c b/src/ntfs-3g.c
-index 93790e4..6d42a19 100644
+index 93790e46..d655b0e0 100644
 --- a/src/ntfs-3g.c
 +++ b/src/ntfs-3g.c
 @@ -602,7 +602,7 @@ static int ntfs_macfuse_getxtimes(const char *org_path,
@@ -47,7 +49,7 @@ index 93790e4..6d42a19 100644
  		ntfs_fuse_update_times(ni, 0);
  	}
  
-@@ -674,6 +674,37 @@ int ntfs_macfuse_setchgtime(const char *path, const struct timespec *tv)
+@@ -674,6 +674,39 @@ int ntfs_macfuse_setchgtime(const char *path, const struct timespec *tv)
  		set_fuse_error(&res);
  	return res;
  }
@@ -65,7 +67,9 @@ index 93790e4..6d42a19 100644
 +	if (!ni)
 +		return -errno;
 +	attrib = ni->flags;
-+	if (flags & UF_HIDDEN)
++	if (ni->mft_no == FILE_root)
++		; /* keep the root hidden, as Windows wants it (see getattr) */
++	else if (flags & UF_HIDDEN)
 +		attrib |= FILE_ATTR_HIDDEN;
 +	else
 +		attrib &= ~FILE_ATTR_HIDDEN;
@@ -85,18 +89,19 @@ index 93790e4..6d42a19 100644
  #endif /* defined(__APPLE__) || defined(__DARWIN__) */
  
  #if FUSE_VERSION >= 30
-@@ -1089,6 +1120,10 @@ nodata :
+@@ -1089,6 +1122,11 @@ nodata :
  	stbuf->st_mtime = ts.tv_sec;
  	}
  #endif
 +#if defined(__APPLE__) || defined(__DARWIN__)
-+	if (ni->flags & FILE_ATTR_HIDDEN)
++	/* Windows marks every volume's root hidden; macOS would hide the volume. */
++	if ((ni->flags & FILE_ATTR_HIDDEN) && ni->mft_no != FILE_root)
 +		stbuf->st_flags |= UF_HIDDEN;
 +#endif
  exit:
  	if (ntfs_inode_close(ni))
  		set_fuse_error(&res);
-@@ -2227,6 +2262,7 @@ static int ntfs_fuse_create(const char *org_path, mode_t typemode, dev_t dev,
+@@ -2227,6 +2265,7 @@ static int ntfs_fuse_create(const char *org_path, mode_t typemode, dev_t dev,
  			}
  			free(reparse);
  #else /* DISABLE_PLUGINS */
@@ -104,7 +109,7 @@ index 93790e4..6d42a19 100644
  			errno = EOPNOTSUPP;
  #endif /* DISABLE_PLUGINS */
  		} else {
-@@ -4106,6 +4142,7 @@ static struct fuse_operations ntfs_3g_ops = {
+@@ -4106,6 +4145,7 @@ static struct fuse_operations ntfs_3g_ops = {
  	.setcrtime	= ntfs_macfuse_setcrtime,
  	.setbkuptime	= ntfs_macfuse_setbkuptime,
  	.setchgtime	= ntfs_macfuse_setchgtime,
@@ -112,7 +117,7 @@ index 93790e4..6d42a19 100644
  #endif /* defined(__APPLE__) || defined(__DARWIN__) */
  	.init		= ntfs_init
  };
-@@ -4708,6 +4745,31 @@ int main(int argc, char *argv[])
+@@ -4708,6 +4748,31 @@ int main(int argc, char *argv[])
  	register_internal_reparse_plugins();
  #endif /* DISABLE_PLUGINS */
  

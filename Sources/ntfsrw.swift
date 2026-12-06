@@ -17,7 +17,7 @@ import DiskArbitration
 import Foundation
 import SystemConfiguration
 
-let version = "1.0"
+let version = "1.1"
 
 // MARK: - Settings
 
@@ -41,6 +41,8 @@ let exitReasons: [Int32: String] = [
 ]
 
 // MARK: - State
+
+let needsFullDiskAccess = "macOS blocked access to the disk. Turn on Full Disk Access for ntfsrw in System Settings > Privacy & Security."
 
 final class Volume {
     let bsd: String          // e.g. disk6s2
@@ -111,6 +113,13 @@ func isDiskImage(_ d: [String: Any]) -> Bool {
     (d[kDADiskDescriptionDeviceModelKey as String] as? String)?.trimmingCharacters(in: .whitespaces) == "Disk Image"
 }
 
+/// Seconds since the disk was attached. (Disk Arbitration sets this key but doesn't declare it;
+/// without it every mount counts as late, which still ends up read-write.)
+func age(_ d: [String: Any]) -> TimeInterval {
+    guard let t = d["DAAppearanceTime"] as? Double else { return .infinity }
+    return CFAbsoluteTimeGetCurrent() - t
+}
+
 func wholeDiskName(_ disk: DADisk) -> String? {
     DADiskCopyWholeDisk(disk).flatMap(bsdName)
 }
@@ -159,6 +168,14 @@ func makeMountPoint(_ name: String, uid: uid_t, gid: gid_t) -> String? {
 }
 
 /// PID of the process holding ntfs-3g's write lock on the device, if any.
+/// The service may open a disk only with Full Disk Access. Without it ntfs-3g's open fails with
+/// EPERM, which ntfs-3g reports as a hibernated volume, so this is checked first.
+func accessBlocked(_ bsd: String) -> Bool {
+    let fd = open("/dev/\(bsd)", O_RDONLY | O_NONBLOCK)
+    if fd >= 0 { close(fd); return false }
+    return errno == EPERM
+}
+
 func lockHolder(_ bsd: String) -> pid_t? {
     let fd = open("/dev/\(bsd)", O_RDONLY | O_NONBLOCK)
     guard fd >= 0 else { return nil }
@@ -250,6 +267,11 @@ func mount(_ disk: DADisk) {
     }
 
     let name = cleanName(desc[kDADiskDescriptionVolumeNameKey as String] as? String)
+    if accessBlocked(bsd) {
+        log("\(bsd): macOS denied access to the disk; ntfsrw needs Full Disk Access")
+        fallBackToReadOnly(disk, bsd, name, needsFullDiskAccess)
+        return
+    }
     guard let mp = makeMountPoint(name, uid: user.uid, gid: user.gid) else {
         log("\(bsd): couldn't create a mount point for \"\(name)\" in \(mountRoot)")
         fallBackToReadOnly(disk, bsd, name, "Couldn't create a folder for it in \(mountRoot).")
@@ -434,10 +456,12 @@ let onMountApproval: DADiskMountApprovalCallback = { disk, _ in
     let desc = describe(disk)
     guard handled(disk), let bsd = bsdName(disk), isNTFS(desc), readOnly[bsd] == nil, !shuttingDown else { return nil }
     present[bsd] = disk
-    // hdiutil (and double-clicking an image) give up on an image whose mount is refused, so let
-    // macOS mount images read-only first; onDescriptionChanged then switches them over.
-    if isDiskImage(desc) && volumes[bsd] == nil { return nil }
     if volumes[bsd] == nil {
+        // A refused mount shows as an error in whatever asked for it, and hdiutil gives up on the
+        // image. So only the automatic mount right after a disk is plugged in, which nothing shows,
+        // is refused. Anything else (Disk Utility, diskutil mount, disk images) gets macOS's
+        // read-only mount first, and onDescriptionChanged then switches it to read-write.
+        if isDiskImage(desc) || age(desc) > 20 { return nil }
         queue.async { mount(disk) }
     }
     return dissent(kDAReturnNotPermitted, "Mounting it read-write with ntfsrw instead.")
@@ -515,15 +539,23 @@ func runDaemon() -> Never {
         signalSources.append(s)
     }
 
-    // Disks attached before anyone logged in get mounted once someone does.
-    let loginTimer = DispatchSource.makeTimerSource(queue: queue)
-    loginTimer.schedule(deadline: .now() + 5, repeating: 5)
-    loginTimer.setEventHandler {
+    // Disks attached before anyone logged in get mounted once someone does, and disks macOS kept
+    // from the service switch to read-write once Full Disk Access is turned on.
+    let retryTimer = DispatchSource.makeTimerSource(queue: queue)
+    retryTimer.schedule(deadline: .now() + 5, repeating: 5)
+    retryTimer.setEventHandler {
         for bsd in waitingForLogin { if let d = present[bsd] { mount(d) } }
+        for (bsd, why) in readOnly where why == needsFullDiskAccess {
+            guard let d = present[bsd], !accessBlocked(bsd) else { continue }
+            log("\(bsd): Full Disk Access is on now")
+            readOnly[bsd] = nil
+            saveState()
+            if let path = volumePath(describe(d)) { takeOver(d, bsd, path) } else { mount(d) }
+        }
     }
-    loginTimer.resume()
+    retryTimer.resume()
 
-    withExtendedLifetime((session, signalSources, loginTimer)) { dispatchMain() }
+    withExtendedLifetime((session, signalSources, retryTimer)) { dispatchMain() }
 }
 
 func printStatus() {

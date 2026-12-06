@@ -1,7 +1,9 @@
 #!/bin/bash
-# Builds ntfsrw into build/dist:
-#   ntfs-3g   the NTFS driver (Tuxera's ntfs-3g, patched, linked against OpenMacFUSE)
-#   ntfsrw    the background service that mounts NTFS drives with it
+# Builds build/dist/ntfsrw.app, which holds everything:
+#   Contents/MacOS/ntfsrw-menu    the menu bar app (Sources/app.swift)
+#   Contents/Resources/ntfsrw     the background service that mounts NTFS drives (Sources/ntfsrw.swift)
+#   Contents/Resources/ntfs-3g    the NTFS driver (Tuxera's ntfs-3g, patched, linked against OpenMacFUSE)
+#   Contents/Resources/service.sh installs the service; the app runs it as root
 #
 # Needs the Xcode Command Line Tools and, from Homebrew: autoconf automake libtool pkgconf
 set -euo pipefail
@@ -11,6 +13,9 @@ BUILD=$ROOT/build
 VENDOR=$BUILD/vendor
 DIST=$BUILD/dist
 JOBS=$(sysctl -n hw.ncpu)
+# Oldest macOS the app runs on (SMAppService needs 13). clang reads this; swiftc gets it via -target.
+export MACOSX_DEPLOYMENT_TARGET=13.0
+SWIFTC=(swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET")
 
 # Pinned sources. Bump these deliberately and re-run the tests.
 NTFS3G_REPO=https://github.com/tuxera/ntfs-3g.git
@@ -101,17 +106,61 @@ echo 'AC_DEFUN([AM_PATH_LIBGCRYPT], [AC_MSG_ERROR([libgcrypt is not used by this
         || die "make failed, see build/make.log"
 )
 
-# --- ntfsrw service ------------------------------------------------------------
-step "Building the ntfsrw service"
-mkdir -p "$DIST" "$BUILD/tools"
-swiftc -O -swift-version 5 -o "$DIST/ntfsrw" "$ROOT/Sources/ntfsrw.swift" \
-    -framework DiskArbitration -framework SystemConfiguration
+# --- ntfsrw.app ---------------------------------------------------------------
+step "Building ntfsrw.app"
+APP=$DIST/ntfsrw.app
+RES=$APP/Contents/Resources
+VERSION=$(sed -n 's/^let version = "\(.*\)"$/\1/p' "$ROOT/Sources/ntfsrw.swift")
+rm -rf "$DIST" "$BUILD/icon.iconset"
+mkdir -p "$APP/Contents/MacOS" "$RES" "$BUILD/tools"
 
-cp "$VENDOR/ntfs-3g/src/ntfs-3g" "$DIST/ntfs-3g"
-cp "$VENDOR/ntfs-3g/ntfsprogs/mkntfs" "$VENDOR/ntfs-3g/ntfsprogs/ntfsfix" "$BUILD/tools/"
-codesign --force --sign - "$DIST/ntfs-3g" "$DIST/ntfsrw" 2>/dev/null
+"${SWIFTC[@]}" -o "$RES/ntfsrw" "$ROOT/Sources/ntfsrw.swift" \
+    -framework DiskArbitration -framework SystemConfiguration
+"${SWIFTC[@]}" -o "$APP/Contents/MacOS/ntfsrw-menu" "$ROOT/Sources/app.swift" \
+    -framework AppKit -framework DiskArbitration -framework ServiceManagement
+cp "$VENDOR/ntfs-3g/src/ntfs-3g" "$RES/"
+install -m 755 "$ROOT/Sources/service.sh" "$RES/"
+cp "$ROOT/launchd/local.ntfsrw.plist" "$RES/"
+cp "$VENDOR/ntfs-3g/ntfsprogs/mkntfs" "$VENDOR/ntfs-3g/ntfsprogs/ntfsfix" "$BUILD/tools/"   # for tests
+
+swiftc -O -o "$BUILD/icon" "$ROOT/Sources/icon.swift" -framework AppKit
+"$BUILD/icon" "$BUILD/icon.iconset"
+iconutil -c icns "$BUILD/icon.iconset" -o "$RES/AppIcon.icns"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>ntfsrw-menu</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.ntfsrw</string>
+	<key>CFBundleName</key>
+	<string>ntfsrw</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>$VERSION</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$MACOSX_DEPLOYMENT_TARGET</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License. Includes ntfs-3g (GPL-2.0-or-later) and OpenMacFUSE (MIT).</string>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signatures: enough to run locally. Inner code first, then the bundle.
+codesign --force --sign - "$RES/ntfs-3g" "$RES/ntfsrw"
+codesign --force --sign - "$APP"
 
 step "Done"
-ls -lh "$DIST"
+echo "Built $APP (version $VERSION)"
 echo
-echo "Next: ./install.sh   (asks for your password, installs the background service)"
+echo "Next: ./install.sh   (copies ntfsrw to Applications and opens it)"

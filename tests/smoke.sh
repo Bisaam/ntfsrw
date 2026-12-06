@@ -6,7 +6,7 @@
 #   ./build.sh && tests/smoke.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
-NTFS3G=$PWD/build/dist/ntfs-3g
+NTFS3G=$PWD/build/dist/ntfsrw.app/Contents/Resources/ntfs-3g
 TOOLS=$PWD/build/tools
 [[ -x $NTFS3G && -x $TOOLS/mkntfs ]] || { echo "Run ./build.sh first." >&2; exit 1; }
 
@@ -45,6 +45,8 @@ SUM=$(shasum -a 256 "$WORK/data.bin" | cut -d' ' -f1)
 
 echo "Mount 1: writing"
 mount_it || { echo "mount failed"; exit 1; }
+# mkntfs marks the root folder hidden, as Windows does; macOS must still show the volume.
+check "volume isn't hidden from Finder" bash -c "! ls -lOd '$MNT' | grep -q hidden"
 check "64 MB file copies intact" bash -c "cp '$WORK/data.bin' '$MNT/data.bin' && [[ \$(shasum -a 256 '$MNT/data.bin' | cut -d' ' -f1) == $SUM ]]"
 check "300 small files"          bash -c "mkdir -p '$MNT/many' && for i in \$(seq 300); do echo \$i > '$MNT/many/f'\$i; done && [[ \$(ls '$MNT/many' | wc -l) -eq 300 ]]"
 check "rename"                   bash -c "mv '$MNT/many/f1' '$MNT/renamed.txt' && [[ \$(cat '$MNT/renamed.txt') == 1 ]]"

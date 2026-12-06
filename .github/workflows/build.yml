@@ -20,13 +20,18 @@ jobs:
       - name: Build
         run: ./build.sh
 
-      - name: Show what was built
+      - name: Check the app
         run: |
-          build/dist/ntfsrw version
-          ls -l build/dist
-          otool -L build/dist/ntfs-3g build/dist/ntfsrw
+          APP=build/dist/ntfsrw.app
+          codesign --verify --deep "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+          "$APP/Contents/Resources/ntfsrw" version
+          otool -L "$APP/Contents/Resources/ntfs-3g" "$APP/Contents/Resources/ntfsrw" "$APP/Contents/MacOS/ntfsrw-menu"
+
+      - name: Zip the app
+        run: ditto -c -k --keepParent build/dist/ntfsrw.app ntfsrw.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: ntfsrw-macos-${{ runner.arch }}
-          path: build/dist/
+          path: ntfsrw.zip

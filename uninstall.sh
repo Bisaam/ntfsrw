@@ -1,17 +1,13 @@
 #!/bin/bash
-# Removes ntfsrw. NTFS drives go back to macOS's read-only driver.
+# Removes ntfsrw: the background service (drives go back to macOS's read-only driver) and the app.
+# (Same as choosing "Uninstall ntfsrw…" in its menu, then moving it to the Trash.)
 set -euo pipefail
-[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+cd "$(dirname "$0")"
 
-LABEL=local.ntfsrw
+pkill -x ntfsrw-menu 2>/dev/null || true   # quit the app if it's running
 
-# Stopping the service unmounts its drives cleanly (it waits for ntfs-3g to save everything).
-launchctl bootout system/$LABEL 2>/dev/null || true
-
-rm -f "/Library/LaunchDaemons/$LABEL.plist" /etc/newsyslog.d/ntfsrw.conf /var/run/ntfsrw.state
-rm -f "/Library/Application Support/ntfsrw/ntfsrw" "/Library/Application Support/ntfsrw/ntfs-3g"
-rmdir "/Library/Application Support/ntfsrw" 2>/dev/null || true
-[[ -L /usr/local/bin/ntfsrw ]] && rm -f /usr/local/bin/ntfsrw
-
-echo "ntfsrw is uninstalled. Reconnect your NTFS drives to mount them (read-only) again."
-echo "The log is kept at /var/log/ntfsrw.log."
+sudo Sources/service.sh uninstall
+rm -rf /Applications/ntfsrw.app
+echo "ntfsrw is uninstalled."
+echo "You can also remove it from System Settings > Privacy & Security > Full Disk Access,"
+echo "and from General > Login Items. The log is kept at /var/log/ntfsrw.log."
