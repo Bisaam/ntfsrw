@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.ntfsrw</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Application Support/ntfsrw/ntfsrw</string>
+		<string>daemon</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<!-- If the service ever crashes, mounted drives keep working; the restarted service adopts them. -->
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<!-- On shutdown or uninstall the service unmounts every drive first (it allows ntfs-3g 25 s). -->
+	<key>ExitTimeOut</key>
+	<integer>40</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/ntfsrw.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/ntfsrw.log</string>
+</dict>
+</plist>

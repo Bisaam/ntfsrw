@@ -1,0 +1,32 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install autoconf automake libtool pkgconf
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Show what was built
+        run: |
+          build/dist/ntfsrw version
+          ls -l build/dist
+          otool -L build/dist/ntfs-3g build/dist/ntfsrw
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntfsrw-macos-${{ runner.arch }}
+          path: build/dist/

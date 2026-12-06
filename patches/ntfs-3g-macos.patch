@@ -1,0 +1,146 @@
+ntfs-3g changes for macOS, used by ntfsrw (applied by build.sh)
+
+1. Run as the desktop user once the disk is open. When the ntfsrw service
+   (root) sets NTFSRW_RUN_AS_UID/GID, ntfs-3g drops to that user after opening
+   the device and before mounting, so the mount belongs to the user and Finder
+   can eject it.
+2. Show the Windows "hidden" attribute as the macOS hidden flag (UF_HIDDEN),
+   like macOS's own NTFS driver, and add a chflags handler so hiding or
+   unhiding a file in Finder sets the attribute.
+3. Fix creation and change times on macOS. getxtimes, setcrtime and setchgtime
+   stored and returned plain Unix seconds where NTFS keeps 100 ns intervals
+   since 1601, so Finder showed wrong creation dates and copies wrote dates
+   that Windows shows as 1601.
+4. Initialise `ni` in ntfs_fuse_create when plugins are disabled (it was used
+   uninitialised when creating a file inside a reparse-point directory).
+
+Changes 2-4 are general fixes that could go upstream.
+
+diff --git a/src/ntfs-3g.c b/src/ntfs-3g.c
+index 93790e4..6d42a19 100644
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -602,7 +602,7 @@ static int ntfs_macfuse_getxtimes(const char *org_path,
+ 	}
+ 	
+ 	/* We have no backup timestamp in NTFS. */
+-	crtime->tv_sec = sle64_to_cpu(ni->creation_time);
++	*crtime = ntfs2timespec(ni->creation_time);
+ exit:
+ 	if (ntfs_inode_close(ni))
+ 		set_fuse_error(&res);
+@@ -624,7 +624,7 @@ int ntfs_macfuse_setcrtime(const char *path, const struct timespec *tv)
+ 		return -errno;
+ 	
+ 	if (tv) {
+-		ni->creation_time = cpu_to_sle64(tv->tv_sec);
++		ni->creation_time = timespec2ntfs(*tv);
+ 		ntfs_fuse_update_times(ni, NTFS_UPDATE_CTIME);
+ 	}
+ 
+@@ -666,7 +666,7 @@ int ntfs_macfuse_setchgtime(const char *path, const struct timespec *tv)
+ 		return -errno;
+ 
+ 	if (tv) {
+-		ni->last_mft_change_time = cpu_to_sle64(tv->tv_sec);
++		ni->last_mft_change_time = timespec2ntfs(*tv);
+ 		ntfs_fuse_update_times(ni, 0);
+ 	}
+ 
+@@ -674,6 +674,37 @@ int ntfs_macfuse_setchgtime(const char *path, const struct timespec *tv)
+ 		set_fuse_error(&res);
+ 	return res;
+ }
++
++/* Finder's hidden flag is the Windows hidden attribute. */
++static int ntfs_macfuse_chflags(const char *path, uint32_t flags)
++{
++	ntfs_inode *ni;
++	le32 attrib;
++	int res = 0;
++
++	if (ntfs_fuse_is_named_data_stream(path))
++		return -EINVAL; /* n/a for named data streams. */
++	ni = ntfs_pathname_to_inode(ctx->vol, NULL, path);
++	if (!ni)
++		return -errno;
++	attrib = ni->flags;
++	if (flags & UF_HIDDEN)
++		attrib |= FILE_ATTR_HIDDEN;
++	else
++		attrib &= ~FILE_ATTR_HIDDEN;
++	if (attrib != ni->flags) {
++		u32 value = le32_to_cpu(attrib); /* CPU order, as for the xattr */
++
++		if (ntfs_set_ntfs_attrib(ni, (const char*)&value,
++				sizeof(value), 0))
++			res = -errno;
++		else
++			ntfs_fuse_update_times(ni, NTFS_UPDATE_CTIME);
++	}
++	if (ntfs_inode_close(ni))
++		set_fuse_error(&res);
++	return res;
++}
+ #endif /* defined(__APPLE__) || defined(__DARWIN__) */
+ 
+ #if FUSE_VERSION >= 30
+@@ -1089,6 +1120,10 @@ nodata :
+ 	stbuf->st_mtime = ts.tv_sec;
+ 	}
+ #endif
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (ni->flags & FILE_ATTR_HIDDEN)
++		stbuf->st_flags |= UF_HIDDEN;
++#endif
+ exit:
+ 	if (ntfs_inode_close(ni))
+ 		set_fuse_error(&res);
+@@ -2227,6 +2262,7 @@ static int ntfs_fuse_create(const char *org_path, mode_t typemode, dev_t dev,
+ 			}
+ 			free(reparse);
+ #else /* DISABLE_PLUGINS */
++			ni = (ntfs_inode*)NULL;
+ 			errno = EOPNOTSUPP;
+ #endif /* DISABLE_PLUGINS */
+ 		} else {
+@@ -4106,6 +4142,7 @@ static struct fuse_operations ntfs_3g_ops = {
+ 	.setcrtime	= ntfs_macfuse_setcrtime,
+ 	.setbkuptime	= ntfs_macfuse_setbkuptime,
+ 	.setchgtime	= ntfs_macfuse_setchgtime,
++	.chflags	= ntfs_macfuse_chflags,
+ #endif /* defined(__APPLE__) || defined(__DARWIN__) */
+ 	.init		= ntfs_init
+ };
+@@ -4708,6 +4745,31 @@ int main(int argc, char *argv[])
+ 	register_internal_reparse_plugins();
+ #endif /* DISABLE_PLUGINS */
+ 
++#if defined(__APPLE__)
++	/*
++	 * ntfsrw: the device is open now. When started by the ntfsrw
++	 * service (as root), continue as the desktop user so that the
++	 * mount belongs to them and Finder can eject it.
++	 */
++	{
++		const char *run_uid = getenv("NTFSRW_RUN_AS_UID");
++		const char *run_gid = getenv("NTFSRW_RUN_AS_GID");
++
++		if (run_uid && run_gid && !getuid()) {
++			uid_t nuid = (uid_t)strtoul(run_uid, NULL, 10);
++			gid_t ngid = (gid_t)strtoul(run_gid, NULL, 10);
++
++			if (nuid && (setgroups(1, &ngid) || setgid(ngid)
++					|| setuid(nuid) || !setuid(0))) {
++				ntfs_log_perror("Failed to switch to uid %u",
++						(unsigned)nuid);
++				err = NTFS_VOLUME_NO_PRIVILEGE;
++				goto err_out;
++			}
++		}
++	}
++#endif /* defined(__APPLE__) */
++
+ 	fh = mount_fuse(parsed_options);
+ 	if (!fh) {
+ 		err = NTFS_VOLUME_FUSE_ERROR;
